@@ -35,9 +35,9 @@ class KemonoCreatorDto(
     val id: String,
     val name: String,
     val service: String,
-    @SerialName("public_id") val publicId: String?,
-    private val indexed: JsonPrimitive?,
-    private val updated: JsonPrimitive?,
+    @SerialName("public_id") val publicId: String? = null,
+    private val indexed: JsonPrimitive? = null,
+    private val updated: JsonPrimitive? = null,
     val favorited: Int = -1,
 ) {
     val indexedDate get() = indexed.toEpochMillis()
@@ -100,7 +100,7 @@ class KemonoTagDto(
 @Serializable
 class KemonoAnnouncementDto(
     val content: String,
-    private val added: String?,
+    private val added: String? = null,
 ) {
     val addedDate: Long
         get() = added.parseKemonoDate(ZoneOffset.UTC)
@@ -110,7 +110,7 @@ class KemonoAnnouncementDto(
 class KemonoFancardDto(
     val hash: String,
     val ext: String,
-    private val added: String?,
+    private val added: String? = null,
 ) {
     val isValidImage: Boolean
         get() = hash.length >= 4 && ext.removePrefix(".").lowercase() in VALID_IMAGE_EXTENSIONS
@@ -128,11 +128,13 @@ class KemonoPostResponseDto(
     private val attachments: List<KemonoFileDto> = emptyList(),
 ) {
     val servers: Map<String, String>
-        get() = (previews + attachments).mapNotNull { file ->
-            val path = file.path ?: return@mapNotNull null
-            val server = file.server ?: return@mapNotNull null
-            path to server
-        }.toMap()
+        get() = buildMap {
+            for (file in previews + attachments) {
+                val path = file.path ?: continue
+                val server = file.server ?: continue
+                put(path, server)
+            }
+        }
 }
 
 @Serializable
@@ -140,17 +142,17 @@ class KemonoPostDto(
     private val id: String,
     val service: String,
     private val user: String,
-    private val title: String?,
-    private val content: String?,
-    private val substring: String?,
+    private val title: String? = null,
+    private val content: String? = null,
+    private val substring: String? = null,
     // Single-post responses return a JSON array; creator post listings return a Postgres array string
-    private val tags: JsonElement?,
-    private val added: String?,
-    private val published: String?,
-    private val edited: String?,
-    private val file: KemonoFileDto?,
+    private val tags: JsonElement? = null,
+    private val added: String? = null,
+    private val published: String? = null,
+    private val edited: String? = null,
+    private val file: KemonoFileDto? = null,
     private val attachments: List<KemonoFileDto> = emptyList(),
-    @SerialName("has_full") val hasFull: Boolean?,
+    @SerialName("has_full") val hasFull: Boolean? = null,
     @SerialName("faved_seq") val favedSeq: Long = 0,
 ) {
     val postPath: String
@@ -165,13 +167,18 @@ class KemonoPostDto(
 
     val images: List<KemonoFileDto>
         get() = files
-            .filter { it.path?.isImageFile() == true }
+            .filter { it.path?.isImageFile() == true && it.preview != true }
             .distinctBy { it.path }
 
-    val zips: List<KemonoFileDto>
+    val previews: List<KemonoFileDto>
         get() = files
-            .filter { it.path?.endsWith(".zip", ignoreCase = true) == true }
+            .filter { it.path?.isImageFile() == true && it.preview == true }
             .distinctBy { it.path }
+
+    val archives: List<KemonoFileDto>
+        get() = files
+            .filter { it.name?.isArchive() == true || it.path?.isArchive() == true }
+            .distinctBy { it.path ?: it.name }
 
     private val contentImagePaths: List<String>
         get() = content
@@ -189,7 +196,8 @@ class KemonoPostDto(
             substring?.let { "<img" in it || "data-image-container" in it } == true
         }
 
-    fun hasContent(includeZips: Boolean) = images.isNotEmpty() || (includeZips && zips.isNotEmpty()) || hasImagesInText
+    fun hasContent(includeImages: Boolean, includeArchives: Boolean) = (includeImages && (images.isNotEmpty() || previews.isNotEmpty() || hasImagesInText)) ||
+        (includeArchives && archives.isNotEmpty())
 
     fun fillServers(servers: Map<String, String>) {
         files.forEach { if (it.server.isNullOrBlank()) it.server = it.path?.let(servers::get) }
@@ -242,17 +250,23 @@ class KemonoPostDto(
 
 @Serializable
 class KemonoFileDto(
-    val path: String?,
-    var server: String?,
-    @SerialName("temp_url") private val tempUrl: String?,
+    val name: String? = null,
+    val path: String? = null,
+    var server: String? = null,
+    @SerialName("preview_only") val preview: Boolean? = null,
+    @SerialName("temp_url") val tempUrl: String? = null,
 ) {
-    val dataUrl: String
-        get() = "$server/data${path.orEmpty()}"
+    val dataUrl: String?
+        get() = when {
+            !server.isNullOrBlank() && !path.isNullOrBlank() -> "$server/data$path"
+            !tempUrl.isNullOrBlank() -> tempUrl
+            else -> null
+        }
 
     fun thumbnailUrl(imgUrl: String) = "$imgUrl/thumbnail/data${path.orEmpty()}"
 
-    fun imageUrl(imgUrl: String, hasFull: Boolean?, fallbackToThumbnail: Boolean) = when {
-        !server.isNullOrBlank() && (hasFull != false || !fallbackToThumbnail) -> dataUrl
+    fun imageUrl(imgUrl: String, hasFull: Boolean? = null, fallbackToThumbnail: Boolean = true): String = when {
+        !server.isNullOrBlank() && (hasFull != false || !fallbackToThumbnail) -> dataUrl ?: thumbnailUrl(imgUrl)
         !tempUrl.isNullOrBlank() -> tempUrl.toHttpUrlOrNull()
             ?.newBuilder()
             ?.fragment(path)
@@ -264,7 +278,7 @@ class KemonoFileDto(
 }
 
 @Serializable
-class KemonoZipPageDto(
+class ImageRequest(
     val url: String,
     val name: String,
     val offset: Long,
@@ -273,11 +287,14 @@ class KemonoZipPageDto(
     val localHeaderAllowance: Int,
 )
 
-internal fun String.isImageFile() = substringAfterLast('.').lowercase() in VALID_IMAGE_EXTENSIONS
+internal fun String.isImageFile() = ext() in VALID_IMAGE_EXTENSIONS
+internal fun String.isArchive() = ext() in VALID_ARCHIVE_EXTENSIONS
+internal fun String?.ext() = this?.substringAfterLast('.', "")?.lowercase().orEmpty()
 
 private val JST_ZONE: ZoneId = ZoneOffset.ofHours(9)
 private val chapterNameDateFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd 'at' HH:mm:ss", Locale.ROOT)
 private val VALID_IMAGE_EXTENSIONS = setOf("png", "jpg", "gif", "jpeg", "webp")
+private val VALID_ARCHIVE_EXTENSIONS = setOf("zip", "rar", "cbz", "cbr", "epub")
 private val POSTGRES_ARRAY_ELEMENT_REGEX = Regex("""(?:^|,)\s*(?:"((?:[^"\\]|\\.)*)"\s*|([^,]*))""")
 private val POSTGRES_ESCAPE_REGEX = Regex("""\\(.)""")
 
