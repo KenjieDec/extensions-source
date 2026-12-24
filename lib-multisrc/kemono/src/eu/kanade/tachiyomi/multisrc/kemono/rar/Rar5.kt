@@ -4,31 +4,11 @@ import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
 
-internal class CrossFileDependencyException(message: String) : RuntimeException(message)
-
-internal fun hasRar5BlockHeaderWithTables(payload: ByteArray): Boolean {
-    if (payload.size < 3) return false
-    val blockFlags = payload[0].toInt() and 0xFF
-    val tablePresent = (blockFlags and 0x80) != 0
-    if (!tablePresent) return false
-    val byteCount = ((blockFlags ushr 3) and 0x03) + 1
-    if (byteCount == 4 || payload.size < 2 + byteCount) return false
-    val expectedChecksum = payload[1].toInt() and 0xFF
-    var blockSize = 0L
-    var calcChecksum = 0x5A xor blockFlags
-    for (i in 0 until byteCount) {
-        val b = payload[2 + i].toInt() and 0xFF
-        blockSize = blockSize or (b.toLong() shl (8 * i))
-        calcChecksum = calcChecksum xor b
-    }
-    return (calcChecksum and 0xFF) == expectedChecksum && blockSize >= 1L
-}
-
 data class Rar5CompressionInfo(
     val version: Int,
     val isSolid: Boolean,
     val method: Int,
-    val dictSize: Long,
+    val dictSize: Int,
     val extraDist: Boolean,
 ) {
     companion object {
@@ -48,7 +28,7 @@ data class Rar5CompressionInfo(
                 version = version,
                 isSolid = isSolid,
                 method = method,
-                dictSize = totalDict,
+                dictSize = totalDict.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
                 extraDist = version == 1 && (compInfo and FCI_RAR5_COMPAT) == 0L,
             )
         }
@@ -56,14 +36,11 @@ data class Rar5CompressionInfo(
 }
 
 internal class Rar5Decoder(
-    private val initialInput: InputStream? = null,
-    dictSize: Long,
+    packedInput: InputStream,
+    dictSize: Int,
     extraDist: Boolean = false,
     maxDictionarySize: Long = 256L * 1024L * 1024L,
     expectedUnpackedSize: Long,
-    private val maxUnpackedSize: Long = expectedUnpackedSize,
-    private val unpackedSizeUnknown: Boolean = false,
-    private val strictStandalone: Boolean = false,
 ) {
     companion object {
         private const val NC = 306
@@ -82,12 +59,8 @@ internal class Rar5Decoder(
         private const val FLUSH_THRESHOLD_BYTES = 32_768L
     }
 
-    private val window = RarDecodeWindow(
-        requestedDictSize = dictSize,
-        maxDictionarySize = maxDictionarySize,
-        maxOutputSize = if (unpackedSizeUnknown) maxUnpackedSize else expectedUnpackedSize,
-    )
-    private var bitReader = RarBitReader(initialInput ?: java.io.ByteArrayInputStream(ByteArray(0)))
+    private val window = RarDecodeWindow(dictSize, maxDictionarySize, expectedUnpackedSize)
+    private val bitReader = RarBitReader(packedInput)
 
     private val distCodes = if (extraDist) DCX else DCB
     private val totalCodes = NC + distCodes + LDC + RC
@@ -102,67 +75,23 @@ internal class Rar5Decoder(
 
     private val oldDist = IntArray(4)
     private var lastLength = 0
-
-    private fun resetStreamState() {
-        window.reset()
-        oldDist.fill(0)
-        lastLength = 0
-        tablesInitialized = false
-    }
+    private var totalWritten = 0L
 
     fun decode(unpackedSize: Long, method: Int, out: OutputStream): Long {
-        val input = initialInput ?: throw IllegalStateException("Rar5Decoder has no initial input stream")
-        return decodeFile(
-            packedInput = input,
-            unpackedSize = unpackedSize,
-            method = method,
-            isSolid = false,
-            out = out,
-            unpackedSizeUnknown = unpackedSizeUnknown,
-            maxUnpackedSize = maxUnpackedSize,
-        )
-    }
-
-    fun decodeFile(
-        packedInput: InputStream,
-        unpackedSize: Long,
-        method: Int,
-        isSolid: Boolean,
-        out: OutputStream,
-        unpackedSizeUnknown: Boolean = false,
-        maxUnpackedSize: Long = unpackedSize,
-    ): Long {
         require(method in 1..5) { "Unsupported RAR5 compression method: $method" }
-        if (!isSolid) {
-            resetStreamState()
-        } else if (!tablesInitialized) {
-            throw IllegalStateException("Solid RAR5 continuation missing prior Huffman tables")
-        }
-        if (!unpackedSizeUnknown && unpackedSize == 0L) return 0L
+        if (unpackedSize == 0L) return 0L
 
-        bitReader = RarBitReader(packedInput)
-        val fileStartPos = window.writePos
-        val fileOutputLimit = if (unpackedSizeUnknown) maxUnpackedSize else unpackedSize
-        var fileWritten = 0L
-
-        while (!decodeNextBlock(fileStartPos, fileOutputLimit, out) { fileWritten += it }) {
-            // Decode until the last block flag is set for this file.
+        while (!decodeNextBlock(unpackedSize, out)) {
+            // Decode until the last block flag is set.
         }
 
-        if (!unpackedSizeUnknown) {
-            require(fileWritten == unpackedSize) {
-                "RAR5 unpacked size mismatch: expected $unpackedSize bytes, decoded $fileWritten bytes"
-            }
+        require(totalWritten == unpackedSize) {
+            "RAR5 unpacked size mismatch: expected $unpackedSize bytes, decoded $totalWritten bytes"
         }
-        return fileWritten
+        return totalWritten
     }
 
-    private fun decodeNextBlock(
-        fileStartPos: Long,
-        fileOutputLimit: Long,
-        out: OutputStream,
-        onFlushed: (Long) -> Unit,
-    ): Boolean {
+    private fun decodeNextBlock(expectedUnpackedSize: Long, out: OutputStream): Boolean {
         bitReader.alignByte()
 
         val blockFlags = bitReader.readBits(8)
@@ -191,10 +120,7 @@ internal class Rar5Decoder(
         val blockEndBit = bitReader.totalBitsRead + (blockSize - 1L) * 8L + blockBitSize
 
         if (tablePresent) readHuffmanTables()
-        if (!tablesInitialized) {
-            if (strictStandalone) throw CrossFileDependencyException("Block missing initial Huffman tables")
-            throw IllegalStateException("RAR5 compressed block missing initial Huffman tables")
-        }
+        require(tablesInitialized) { "RAR5 compressed block missing initial Huffman tables" }
 
         while (bitReader.totalBitsRead < blockEndBit) {
             val sym = mainTable.readSym(bitReader)
@@ -206,37 +132,24 @@ internal class Rar5Decoder(
                 }
 
                 sym == SYM_REPEAT_LAST -> {
-                    if (lastLength == 0) {
-                        if (strictStandalone) throw CrossFileDependencyException("Repeat-last references prior file")
-                    } else {
-                        window.copyBytes(oldDist[0], lastLength)
-                    }
+                    if (lastLength > 0) window.copyBytes(oldDist[0], lastLength)
                 }
 
                 sym in SYM_RECENT_DIST_START..SYM_RECENT_DIST_END -> {
                     val distIdx = sym - SYM_RECENT_DIST_START
                     val distance = oldDist[distIdx]
-                    if (distance == 0 && strictStandalone) {
-                        throw CrossFileDependencyException("Recent distance slot $distIdx references prior file")
-                    }
                     for (i in distIdx downTo 1) oldDist[i] = oldDist[i - 1]
                     oldDist[0] = distance
 
                     lastLength = slotToLength(repDistTable.readSym(bitReader))
-                    if (strictStandalone && distance.toLong() > window.writePos) {
-                        throw CrossFileDependencyException("Recent match distance $distance exceeds local output (${window.writePos})")
-                    }
                     window.copyBytes(distance, lastLength)
                 }
 
                 sym in SYM_LENGTH_START until NC -> {
                     var length = slotToLength(sym - SYM_LENGTH_START)
                     val distance64 = decodeDistance(distTable.readSym(bitReader))
-                    if (strictStandalone && distance64 > window.writePos) {
-                        throw CrossFileDependencyException("Match distance $distance64 exceeds local output (${window.writePos})")
-                    }
-                    require(distance64 in 1L..window.declaredDictSize && distance64 <= window.writePos && distance64 <= window.size.toLong()) {
-                        "RAR5 match distance $distance64 out of bounds (dict=${window.declaredDictSize}, win=${window.size}, writePos=${window.writePos})"
+                    require(distance64 <= window.declaredDictSize.toLong()) {
+                        "RAR5 match distance $distance64 exceeds dictionary (${window.declaredDictSize})"
                     }
                     val distance = distance64.toInt()
 
@@ -257,10 +170,10 @@ internal class Rar5Decoder(
             }
 
             if (window.availableToFlush() >= FLUSH_THRESHOLD_BYTES) {
-                onFlushed(window.flushTo(out))
+                totalWritten += window.flushTo(out)
             }
-            require(window.writePos - fileStartPos <= fileOutputLimit) {
-                "RAR5 stream exceeded output limit (${window.writePos - fileStartPos} > $fileOutputLimit)"
+            require(window.writePos <= expectedUnpackedSize) {
+                "RAR5 stream exceeded expected unpacked size (${window.writePos} > $expectedUnpackedSize)"
             }
         }
 
@@ -268,7 +181,7 @@ internal class Rar5Decoder(
             "RAR5 block overran declared size by ${bitReader.totalBitsRead - blockEndBit} bits"
         }
 
-        onFlushed(window.flushTo(out))
+        totalWritten += window.flushTo(out)
         return isLastBlock
     }
 
@@ -516,12 +429,12 @@ private class RarHuffmanDecoder {
 }
 
 private class RarDecodeWindow(
-    requestedDictSize: Long,
+    requestedDictSize: Int,
     maxDictionarySize: Long = 256L * 1024L * 1024L,
-    maxOutputSize: Long,
+    expectedUnpackedSize: Long,
 ) {
     val size: Int
-    val declaredDictSize: Long
+    val declaredDictSize: Int
     private val mask: Int
     private val buf: ByteArray
 
@@ -530,31 +443,22 @@ private class RarDecodeWindow(
     private var readPos = 0L
 
     init {
-        require(requestedDictSize > 0L) { "Dictionary size must be positive: $requestedDictSize" }
-        require(maxOutputSize >= 0L) { "Unpacked size must be non-negative: $maxOutputSize" }
-        declaredDictSize = requestedDictSize
-
-        // Non-solid RAR5/RAR7 entries only ever reference bytes within [0, writePos), so a file
-        // inside a 512MB/1GB/4GB-dict archive only allocates what its output size actually needs.
-        val effectiveNeed = minOf(requestedDictSize, maxOf(maxOutputSize, 0x10000L))
-        require(effectiveNeed <= maxDictionarySize && effectiveNeed <= Int.MAX_VALUE.toLong()) {
-            "Requested RAR window ($effectiveNeed bytes) exceeds maxDictionarySize ($maxDictionarySize bytes)"
+        require(requestedDictSize > 0) { "Dictionary size must be positive: $requestedDictSize" }
+        var declaredPow2 = 0x10000L
+        while (declaredPow2 < requestedDictSize.toLong()) declaredPow2 = declaredPow2 shl 1
+        require(declaredPow2 <= maxDictionarySize && declaredPow2 <= Int.MAX_VALUE.toLong()) {
+            "Requested RAR dictionary size ($declaredPow2 bytes) exceeds maxDictionarySize ($maxDictionarySize bytes)"
         }
+        declaredDictSize = declaredPow2.toInt()
+
+        require(expectedUnpackedSize >= 0L) { "Unpacked size must be non-negative: $expectedUnpackedSize" }
         var allocPow2 = 0x10000L
-        while (allocPow2 < effectiveNeed) {
+        while (allocPow2 < expectedUnpackedSize && allocPow2 < declaredPow2) {
             allocPow2 = allocPow2 shl 1
         }
-        require(allocPow2 <= maxDictionarySize && allocPow2 <= Int.MAX_VALUE.toLong()) {
-            "Allocated RAR window ($allocPow2 bytes) exceeds maxDictionarySize ($maxDictionarySize bytes)"
-        }
-        size = allocPow2.toInt()
+        size = minOf(declaredPow2, allocPow2).toInt()
         mask = size - 1
         buf = ByteArray(size)
-    }
-
-    fun reset() {
-        writePos = 0L
-        readPos = 0L
     }
 
     fun availableToFlush(): Long = writePos - readPos
@@ -565,11 +469,11 @@ private class RarDecodeWindow(
     }
 
     fun copyBytes(distance: Int, length: Int) {
-        require(distance.toLong() in 1L..declaredDictSize && distance <= size) {
-            "Invalid LZ match distance: $distance (dictionary=$declaredDictSize, win=$size)"
+        require(distance in 1..declaredDictSize) {
+            "Invalid LZ match distance: $distance (dictionary=$declaredDictSize)"
         }
         require(distance.toLong() <= writePos) {
-            "Invalid RAR5 match distance $distance before start of stream (writePos=$writePos)"
+            "Invalid non-solid RAR5 match distance $distance before start of stream (writePos=$writePos)"
         }
         if (length <= 0) return
 
